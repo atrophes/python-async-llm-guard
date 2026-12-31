@@ -111,13 +111,18 @@ class GuardProxyServer:
                     self._send_json(400, {"error": "invalid JSON body"})
                     return
 
-                if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
-                    self._send_json(400, {"error": "payload must be a JSON object with a messages list"})
+                msgs = payload.get("messages") if isinstance(payload, dict) else None
+                if not isinstance(payload, dict) or not isinstance(msgs, list) or len(msgs) == 0:
+                    self._send_json(400, {"error": "payload must be a JSON object with a non-empty messages list"})
                     return
 
                 req_id = self.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
                 est_tokens = payload.get("max_tokens")
-                estimated_tokens = est_tokens if isinstance(est_tokens, int) and est_tokens > 0 else 500
+                estimated_tokens = (
+                    est_tokens
+                    if isinstance(est_tokens, int) and not isinstance(est_tokens, bool) and est_tokens > 0
+                    else 500
+                )
                 want_stream = payload.get("stream") is True
 
                 if want_stream:
@@ -139,7 +144,10 @@ class GuardProxyServer:
                         extra["Retry-After"] = str(int(max(1, round(exc.retry_after_s))))
                     self._send_json(exc.status, {"error": str(exc)}, extra_headers=extra)
                 except GuardExhaustedError as exc:
-                    self._send_json(502, {"error": str(exc)}, extra_headers={"X-Request-ID": req_id})
+                    extra = {"X-Request-ID": req_id}
+                    if isinstance(exc.last_exc, BackendHttpError) and exc.last_exc.retry_after_s is not None:
+                        extra["Retry-After"] = str(int(max(1, round(exc.last_exc.retry_after_s))))
+                    self._send_json(502, {"error": str(exc)}, extra_headers=extra)
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)}, extra_headers={"X-Request-ID": req_id})
 
@@ -159,14 +167,28 @@ class GuardProxyServer:
                     finally:
                         await gen.aclose()
 
-                asyncio.run_coroutine_threadsafe(_pump(), proxy._loop)
-                kind, first = out_q.get(timeout=60.0)
+                pump_fut = asyncio.run_coroutine_threadsafe(_pump(), proxy._loop)
+                try:
+                    kind, first = out_q.get(timeout=60.0)
+                except Exception as exc:
+                    pump_fut.cancel()
+                    self._send_json(504, {"error": f"stream timeout: {exc}"}, extra_headers={"X-Request-ID": req_id})
+                    return
+
                 if kind == "error":
                     err = first
                     if isinstance(err, BucketTimeoutError):
                         self._send_json(429, {"error": str(err)}, extra_headers={"Retry-After": "1", "X-Request-ID": req_id})
                     elif isinstance(err, BackendHttpError):
-                        self._send_json(err.status, {"error": str(err)}, extra_headers={"X-Request-ID": req_id})
+                        extra = {"X-Request-ID": req_id}
+                        if err.retry_after_s is not None:
+                            extra["Retry-After"] = str(int(max(1, round(err.retry_after_s))))
+                        self._send_json(err.status, {"error": str(err)}, extra_headers=extra)
+                    elif isinstance(err, GuardExhaustedError):
+                        extra = {"X-Request-ID": req_id}
+                        if isinstance(err.last_exc, BackendHttpError) and err.last_exc.retry_after_s is not None:
+                            extra["Retry-After"] = str(int(max(1, round(err.last_exc.retry_after_s))))
+                        self._send_json(502, {"error": str(err)}, extra_headers=extra)
                     else:
                         self._send_json(502, {"error": str(err)}, extra_headers={"X-Request-ID": req_id})
                     return
@@ -198,7 +220,10 @@ class GuardProxyServer:
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except OSError:
-                    pass
+                    pump_fut.cancel()
+                finally:
+                    if not pump_fut.done():
+                        pump_fut.cancel()
                 self.close_connection = True
 
             def log_message(self, format: str, *args: object) -> None:
@@ -222,9 +247,15 @@ class GuardProxyServer:
         """Shut down HTTP server and background asyncio event loop cleanly."""
         self._httpd.shutdown()
         self._httpd.server_close()
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self.client.aclose(), self._loop).result(timeout=2.0)
+            except Exception:
+                pass
+            self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=2.0)
-        self._loop.close()
+        if not self._loop.is_closed():
+            self._loop.close()
 
 
 def main() -> None:

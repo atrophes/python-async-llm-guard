@@ -27,6 +27,10 @@ class CircuitOpenError(RuntimeError):
 class GuardExhaustedError(RuntimeError):
     """Raised when all healthy backends and retries have been exhausted."""
 
+    def __init__(self, message: str = "", last_exc: BaseException | None = None) -> None:
+        super().__init__(message)
+        self.last_exc = last_exc
+
 
 class BackendHttpError(RuntimeError):
     """Structured HTTP error carrying status code and optional Retry-After."""
@@ -609,6 +613,7 @@ class AsyncLlmGuardClient:
                 raise
 
         try:
+            hedged_fell_through = False
             if self.hedge_delay_s is not None and len(self.backends) >= 2:
                 b0, b1 = self.backends[0], self.backends[1]
                 try:
@@ -633,25 +638,29 @@ class AsyncLlmGuardClient:
                         self.metrics["requests_failed_total"] += 1
                         raise
                     candidates = remaining
+                    hedged_fell_through = True
             else:
                 candidates = self.backends
 
             errors: list[str] = []
+            last_exc: BaseException | None = None
+            failover_offset = 1 if hedged_fell_through else 0
             for idx, backend in enumerate(candidates):
                 try:
                     res = await self._call_backend_with_retry(backend, payload, request_id=req_id)
-                    if idx > 0:
+                    if idx + failover_offset > 0:
                         self.metrics["failovers_total"] += 1
                     await self._reconcile_usage(estimated_tokens, res)
                     return res
                 except BaseException as exc:
+                    last_exc = exc
                     errors.append(f"{backend.name}:{exc}")
                     if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
                         self.metrics["requests_failed_total"] += 1
                         raise
 
             self.metrics["requests_failed_total"] += 1
-            raise GuardExhaustedError("; ".join(errors))
+            raise GuardExhaustedError("; ".join(errors), last_exc=last_exc)
         except BaseException:
             await self._refund_failed_reservation(estimated_tokens)
             raise
@@ -741,6 +750,7 @@ class AsyncLlmGuardClient:
         cancel_event: threading.Event | None = None
         reader_task: asyncio.Task[None] | None = None
         errors: list[str] = []
+        last_exc: BaseException | None = None
 
         for idx, backend in enumerate(self.backends):
             await self._acquire_bulkhead(backend)
@@ -754,6 +764,7 @@ class AsyncLlmGuardClient:
                 break
             except BaseException as exc:
                 self._release_bulkhead(backend)
+                last_exc = exc
                 errors.append(f"{backend.name}:{exc}")
                 if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
                     self.metrics["requests_failed_total"] += 1
@@ -763,7 +774,7 @@ class AsyncLlmGuardClient:
         if selected_backend is None or queue is None or cancel_event is None or reader_task is None:
             self.metrics["requests_failed_total"] += 1
             await self._refund_failed_reservation(estimated_tokens)
-            raise GuardExhaustedError("; ".join(errors))
+            raise GuardExhaustedError("; ".join(errors), last_exc=last_exc)
 
         last_total_tokens: int | None = None
         yielded_chunks = 0
@@ -818,34 +829,84 @@ class AsyncLlmGuardClient:
                 await self.limiter.reconcile_tokens(estimated_tokens, total_tok)
 
     def render_prometheus(self) -> str:
-        lines = [
-            "# HELP llm_guard_requests_total Total chat completion calls",
-            "# TYPE llm_guard_requests_total counter",
-            f"llm_guard_requests_total {self.metrics['requests_total']}",
-            f"llm_guard_retries_total {self.metrics['retries_total']}",
-            f"llm_guard_failovers_total {self.metrics['failovers_total']}",
-            f"llm_guard_hedged_wins_primary_total {self.metrics['hedged_wins_primary_total']}",
-            f"llm_guard_hedged_wins_secondary_total {self.metrics['hedged_wins_secondary_total']}",
-            f"llm_guard_rate_limited_total {self.metrics['rate_limited_total']}",
-            f"llm_guard_requests_failed_total {self.metrics['requests_failed_total']}",
-            f"llm_guard_stream_chunks_total {self.metrics['stream_chunks_total']}",
-            f"llm_guard_tokens_actual_total {self.metrics['tokens_actual_total']}",
-            f"llm_guard_tokens_refunded_on_error_total {self.metrics['tokens_refunded_on_error_total']}",
+        counter_defs = [
+            ("requests_total", "Total chat completion calls"),
+            ("retries_total", "Total backend retry attempts"),
+            ("failovers_total", "Total successful failovers to backup backends"),
+            ("hedged_wins_primary_total", "Total hedged calls won by primary backend"),
+            ("hedged_wins_secondary_total", "Total hedged calls won by secondary backend"),
+            ("rate_limited_total", "Total calls rejected by local rate limiter"),
+            ("requests_failed_total", "Total calls failing across all backends"),
+            ("stream_chunks_total", "Total SSE chunks yielded"),
+            ("tokens_actual_total", "Total actual tokens reported by upstream usage"),
+            ("tokens_refunded_on_error_total", "Total reserved tokens refunded after failed calls"),
         ]
+        lines: list[str] = []
+        for key, help_text in counter_defs:
+            metric = f"llm_guard_{key}"
+            lines.append(f"# HELP {metric} {help_text}")
+            lines.append(f"# TYPE {metric} counter")
+            lines.append(f"{metric} {self.metrics[key]}")
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_requests_total Requests attempted per backend",
+                "# TYPE llm_guard_backend_requests_total counter",
+            ]
+        )
         for b in self.backends:
-            br = self.breakers[b.name]
-            is_open = 1 if br.state is CircuitState.OPEN else 0
             lines.append(
                 f'llm_guard_backend_requests_total{{backend="{b.name}"}} {self.metrics[f"backend_requests_total:{b.name}"]}'
             )
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_errors_total Request errors per backend",
+                "# TYPE llm_guard_backend_errors_total counter",
+            ]
+        )
+        for b in self.backends:
             lines.append(
                 f'llm_guard_backend_errors_total{{backend="{b.name}"}} {self.metrics[f"backend_errors_total:{b.name}"]}'
             )
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_in_flight Currently active in-flight calls per backend",
+                "# TYPE llm_guard_backend_in_flight gauge",
+            ]
+        )
+        for b in self.backends:
             lines.append(f'llm_guard_backend_in_flight{{backend="{b.name}"}} {self._in_flight[b.name]}')
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_circuit_open Whether the backend circuit breaker is OPEN (1) or not (0)",
+                "# TYPE llm_guard_backend_circuit_open gauge",
+            ]
+        )
+        for b in self.backends:
+            is_open = 1 if self.breakers[b.name].state is CircuitState.OPEN else 0
             lines.append(f'llm_guard_backend_circuit_open{{backend="{b.name}"}} {is_open}')
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_latency_ms_sum Cumulative backend request latency in milliseconds",
+                "# TYPE llm_guard_backend_latency_ms_sum counter",
+            ]
+        )
+        for b in self.backends:
             lines.append(
                 f'llm_guard_backend_latency_ms_sum{{backend="{b.name}"}} {self._latency_ms_sum[b.name]:.3f}'
             )
+
+        lines.extend(
+            [
+                "# HELP llm_guard_backend_latency_ms_count Total completed latency observations per backend",
+                "# TYPE llm_guard_backend_latency_ms_count counter",
+            ]
+        )
+        for b in self.backends:
             lines.append(
                 f'llm_guard_backend_latency_ms_count{{backend="{b.name}"}} {self._latency_ms_count[b.name]}'
             )

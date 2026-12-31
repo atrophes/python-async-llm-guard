@@ -625,3 +625,86 @@ def test_guard_exhausted_refunds_tokens_and_proxy_rejects_chunked() -> None:
         assert err400.value.code == 400
     finally:
         proxy.close()
+
+
+def test_hedged_fallthrough_counts_failover_and_prometheus_types() -> None:
+    async def run() -> None:
+        async def mock_transport(backend: BackendConfig, payload: dict) -> dict:
+            if backend.name in {"p1", "p2"}:
+                raise BackendHttpError(503, "busy")
+            return {"id": "p3-ok", "usage": {"total_tokens": 40}}
+
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(name="p1", url="http://127.0.0.1:0/v1", model="m1"),
+                BackendConfig(name="p2", url="http://127.0.0.1:0/v1", model="m2"),
+                BackendConfig(name="p3", url="http://127.0.0.1:0/v1", model="m3"),
+            ],
+            retry_policy=RetryPolicy(max_attempts=1),
+            hedge_delay_s=0.005,
+            transport=mock_transport,
+        )
+        res = await client.chat_completion({"messages": [{"role": "user", "content": "hi"}]})
+        assert res["id"] == "p3-ok"
+        assert client.metrics["failovers_total"] == 1
+        prom = client.render_prometheus()
+        assert "# TYPE llm_guard_failovers_total counter" in prom
+        assert "# TYPE llm_guard_backend_in_flight gauge" in prom
+        assert "# TYPE llm_guard_backend_latency_ms_count counter" in prom
+
+    asyncio.run(run())
+
+
+def test_proxy_rejects_bool_max_tokens_empty_messages_and_forwards_sse_retry_after() -> None:
+    class Mock503Upstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(503)
+            self.send_header("Retry-After", "4")
+            self.end_headers()
+            self.wfile.write(b'{"error":"overloaded"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Mock503Upstream)
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    limiter = DualRateLimiter(rpm=600, tpm=60000, rpm_burst=20, tpm_burst=1000)
+    client = AsyncLlmGuardClient(
+        backends=[BackendConfig(name="up", url=f"http://127.0.0.1:{up_port}/v1/chat/completions", model="m1")],
+        limiter=limiter,
+        retry_policy=RetryPolicy(max_attempts=1),
+    )
+    proxy = GuardProxyServer(client, host="127.0.0.1", port=0)
+    port = proxy.start()
+    try:
+        # Empty messages list must return 400
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_empty:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert err_empty.value.code == 400
+
+        # SSE upstream 503 must forward Retry-After header and refund tokens (not treat bool max_tokens=True as 1)
+        sse_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": True, "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_sse:
+            urllib.request.urlopen(sse_req, timeout=5)
+        assert err_sse.value.code == 502
+        assert err_sse.value.headers.get("Retry-After") == "4"
+        assert client.metrics["tokens_refunded_on_error_total"] == 500
+    finally:
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
