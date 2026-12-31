@@ -143,9 +143,29 @@ class GuardProxyServer:
 
                 te = self.headers.get("Transfer-Encoding", "")
                 if te:
-                    raw_cl = self.headers.get("Content-Length", "").strip()
-                    if raw_cl.isdigit() and int(raw_cl) <= 65536:
-                        _ = self.rfile.read(int(raw_cl))
+                    # Drain bounded chunked bodies before replying so clients can
+                    # finish their upload instead of seeing a connection reset.
+                    drained = 0
+                    try:
+                        while True:
+                            size_line = self.rfile.readline(128)
+                            if not size_line:
+                                break
+                            size_text = size_line.split(b";", 1)[0].strip()
+                            size = int(size_text, 16)
+                            if size == 0:
+                                while True:
+                                    trailer = self.rfile.readline(8192)
+                                    if trailer in {b"", b"\r\n", b"\n"}:
+                                        break
+                                break
+                            if size > proxy.max_request_bytes - drained:
+                                break
+                            if len(self.rfile.read(size)) != size or self.rfile.read(2) not in {b"\r\n", b"\n"}:
+                                break
+                            drained += size
+                    except (OSError, ValueError):
+                        pass
                     self._send_json(400, {"error": "chunked transfer encoding is not supported"}, close=True)
                     return
 

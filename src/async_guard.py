@@ -428,22 +428,46 @@ def _stream_sse_sync(
         except RuntimeError:
             pass
 
+    data_lines: list[str] = []
+
+    def dispatch_event() -> bool:
+        """Parse one SSE event; return False after the terminal [DONE] event."""
+        if not data_lines:
+            return True
+        data_str = "\n".join(data_lines)
+        data_lines.clear()
+        if data_str == "[DONE]":
+            return False
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            # A malformed event should not tear down an otherwise healthy stream.
+            emit("malformed", data_str)
+            return True
+        if isinstance(chunk, dict):
+            emit("chunk", chunk)
+        else:
+            emit("malformed", data_str)
+        return True
+
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             for raw_line in resp:
                 if cancel_event.is_set():
                     break
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line or line.startswith(":") or not line.startswith("data:"):
+                if not line:
+                    if not dispatch_event():
+                        break
                     continue
-                data_str = line[5:].strip()
-                if not data_str:
+                if line.startswith(":"):
                     continue
-                if data_str == "[DONE]":
-                    break
-                chunk = json.loads(data_str)
-                if isinstance(chunk, dict):
-                    emit("chunk", chunk)
+                if not line.startswith("data:"):
+                    continue
+                value = line[5:]
+                data_lines.append(value[1:] if value.startswith(" ") else value)
+            else:
+                dispatch_event()
     except urllib.error.HTTPError as exc:
         retry_after = _parse_retry_after(exc.headers)
         detail = exc.read().decode("utf-8", errors="replace")
@@ -731,9 +755,18 @@ class AsyncLlmGuardClient:
                 )
             )
             try:
-                kind, value = await asyncio.wait_for(queue.get(), timeout=backend.timeout_s)
-                if kind == "error":
-                    raise value
+                deadline = loop.time() + backend.timeout_s
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    kind, value = await asyncio.wait_for(queue.get(), timeout=remaining)
+                    if kind == "malformed":
+                        self.metrics["sse_malformed_events_total"] += 1
+                        continue
+                    if kind == "error":
+                        raise value
+                    break
                 elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
                 self._latency_ms_sum[backend.name] += elapsed_ms
                 self._latency_ms_count[backend.name] += 1
@@ -844,6 +877,9 @@ class AsyncLlmGuardClient:
                         self.metrics[f"backend_errors_total:{selected_backend.name}"] += 1
                         self.metrics["requests_failed_total"] += 1
                         raise value
+                    if kind == "malformed":
+                        self.metrics["sse_malformed_events_total"] += 1
+                        continue
                     if kind == "chunk":
                         self.metrics["stream_chunks_total"] += 1
                         yielded_chunks += 1
@@ -886,6 +922,7 @@ class AsyncLlmGuardClient:
             ("stream_chunks_total", "Total SSE chunks yielded"),
             ("tokens_actual_total", "Total actual tokens reported by upstream usage"),
             ("tokens_refunded_on_error_total", "Total reserved tokens refunded after failed calls"),
+            ("sse_malformed_events_total", "Total malformed or non-object SSE events discarded"),
         ]
         lines: list[str] = []
         for key, help_text in counter_defs:

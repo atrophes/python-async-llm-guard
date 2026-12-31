@@ -259,7 +259,7 @@ def test_backend_concurrency_bulkhead_and_headers() -> None:
             with lock:
                 seen_headers.append(
                     {
-                        "auth": self.headers.get("Authorization", ""),
+                        "label": self.headers.get("X-Client-Label", ""),
                         "req_id": self.headers.get("X-Request-ID", ""),
                     }
                 )
@@ -284,7 +284,7 @@ def test_backend_concurrency_bulkhead_and_headers() -> None:
                     name="capped",
                     url=f"http://127.0.0.1:{port}/v1/chat/completions",
                     model="m1",
-                    headers={"Authorization": "Bearer test-token"},
+                    headers={"X-Client-Label": "test-client"},
                     max_in_flight=2,
                 )
             ]
@@ -303,7 +303,7 @@ def test_backend_concurrency_bulkhead_and_headers() -> None:
         # 4 calls of ~30ms with max_in_flight=2 must take >= 2 batches (~0.06s), not 1 batch (~0.03s).
         assert elapsed >= 0.055
         assert len(seen_headers) == 4
-        assert all(h["auth"] == "Bearer test-token" for h in seen_headers)
+        assert all(h["label"] == "test-client" for h in seen_headers)
         assert {h["req_id"] for h in seen_headers} == {"trace-0", "trace-1", "trace-2", "trace-3"}
         prom = client.render_prometheus()
         assert 'llm_guard_backend_in_flight{backend="capped"} 0' in prom
@@ -455,6 +455,63 @@ def test_sse_early_cancellation_releases_bulkhead_cleanly() -> None:
         server.server_close()
 
 
+def test_sse_malformed_and_multiline_events_are_discarded_without_abort() -> None:
+    class ResilientSseHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            events = [
+                b'data: {"id":"first","choices":[]}\n\n',
+                b"data: {not-json}\n\n",
+                b"data: []\n\n",
+                b'data: {\n',
+                b'data:   "id": "multiline",\n',
+                b'data:   "choices": []\n',
+                b"data: }\n\n",
+                b"data: [DONE]\n\n",
+            ]
+            for event in events:
+                self.wfile.write(event)
+                self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ResilientSseHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run() -> None:
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="resilient-sse",
+                    url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                    model="stream-model",
+                )
+            ]
+        )
+        chunks = [
+            chunk
+            async for chunk in client.stream_chat_completion(
+                {"messages": [{"role": "user", "content": "parse this"}]}
+            )
+        ]
+        assert [chunk["id"] for chunk in chunks] == ["first", "multiline"]
+        assert client.metrics["sse_malformed_events_total"] == 2
+        assert "llm_guard_sse_malformed_events_total 2" in client.render_prometheus()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_failed_calls_refund_tokens_and_hedged_400_fails_fast() -> None:
     calls: list[str] = []
 
@@ -478,7 +535,7 @@ def test_failed_calls_refund_tokens_and_hedged_400_fails_fast() -> None:
             transport=mock_transport,
         ) as client:
             assert client._build_headers(
-                BackendConfig(name="x", url="http://x", model="m", headers={"x-request-id": "custom"}),
+                BackendConfig(name="x", url="http://127.0.0.1", model="m", headers={"x-request-id": "custom"}),
                 "auto-id",
             ) == {"x-request-id": "custom"}
 
