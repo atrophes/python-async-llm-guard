@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -92,28 +93,32 @@ class AsyncTokenBucket:
             return 0.0
 
         deadline = (self._clock() + timeout_s) if timeout_s is not None else None
-        total_waited = 0.0
 
-        while True:
-            async with self._lock:
-                now = self._clock()
-                self._refill(now)
-                if self._tokens >= amount:
-                    self._tokens -= amount
-                    return total_waited
-                deficit = amount - self._tokens
-                wait_s = deficit / self.rate_per_sec
-
+        async with self._lock:
+            now = self._clock()
+            self._refill(now)
+            if self._tokens >= amount:
+                self._tokens -= amount
+                return 0.0
+            deficit = amount - self._tokens
+            wait_s = deficit / self.rate_per_sec
             if deadline is not None:
-                remaining = deadline - self._clock()
+                remaining = deadline - now
                 if remaining <= 0 or wait_s > remaining:
                     raise BucketTimeoutError(
                         f"token bucket timeout (needed {wait_s:.4f}s, remaining {max(0.0, remaining):.4f}s)"
                     )
+            # Reserve against the virtual debt horizon so concurrent callers sleep in parallel
+            # without thundering-herd wakeups.
+            self._tokens -= amount
 
-            t0 = self._clock()
+        t0 = self._clock()
+        try:
             await asyncio.sleep(wait_s)
-            total_waited += max(0.0, self._clock() - t0)
+        except BaseException:
+            await self.refund(amount)
+            raise
+        return max(0.0, self._clock() - t0)
 
     async def refund(self, amount: float) -> float:
         """Return unused reserved tokens up to capacity; returns new balance."""
@@ -231,6 +236,12 @@ class CircuitBreaker:
             self._half_open_in_flight = False
             self._state = CircuitState.CLOSED
 
+    async def abort_probe(self) -> None:
+        """Release an in-flight HALF_OPEN probe slot without counting caller cancellation as a failure."""
+        async with self._lock:
+            if self._state is CircuitState.HALF_OPEN:
+                self._half_open_in_flight = False
+
     async def record_failure(self) -> None:
         async with self._lock:
             now = self._clock()
@@ -342,6 +353,15 @@ class BackendConfig:
     max_in_flight: int | None = None
 
     def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("backend name must be non-empty")
+        parsed = urllib.parse.urlsplit(self.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"backend url must be http/https with host: {self.url!r}")
+        if self.timeout_s <= 0:
+            raise ValueError("timeout_s must be > 0")
+        if self.recovery_timeout_s < 0:
+            raise ValueError("recovery_timeout_s must be >= 0")
         if self.max_in_flight is not None and self.max_in_flight < 1:
             raise ValueError("max_in_flight must be >= 1 when provided")
 
@@ -450,6 +470,11 @@ class AsyncLlmGuardClient:
         if not backends:
             raise ValueError("at least one backend is required")
         self.backends = list(backends)
+        seen_names: set[str] = set()
+        for b in self.backends:
+            if b.name in seen_names:
+                raise ValueError(f"duplicate backend name: {b.name!r}")
+            seen_names.add(b.name)
         self.limiter = limiter
         self.retry_policy = retry_policy or RetryPolicy()
         self.hedge_delay_s = hedge_delay_s
@@ -570,6 +595,10 @@ class AsyncLlmGuardClient:
                 res = await asyncio.wait_for(coro, timeout=backend.timeout_s)
                 await breaker.record_success()
                 return res
+            except asyncio.CancelledError:
+                if is_probe:
+                    await breaker.abort_probe()
+                raise
             except BaseException as exc:
                 last_exc = exc
                 self.metrics[f"backend_errors_total:{backend.name}"] += 1
@@ -628,6 +657,8 @@ class AsyncLlmGuardClient:
                         self.metrics["hedged_wins_primary_total"] += 1
                     await self._reconcile_usage(estimated_tokens, res)
                     return res
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as exc:
                     if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
                         self.metrics["requests_failed_total"] += 1
@@ -652,6 +683,8 @@ class AsyncLlmGuardClient:
                         self.metrics["failovers_total"] += 1
                     await self._reconcile_usage(estimated_tokens, res)
                     return res
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as exc:
                     last_exc = exc
                     errors.append(f"{backend.name}:{exc}")
@@ -707,6 +740,15 @@ class AsyncLlmGuardClient:
                 await breaker.record_success()
                 first_chunk = value if kind == "chunk" else None
                 return first_chunk, queue, cancel_event, reader_task
+            except asyncio.CancelledError:
+                elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                self._latency_ms_sum[backend.name] += elapsed_ms
+                self._latency_ms_count[backend.name] += 1
+                cancel_event.set()
+                await asyncio.gather(reader_task, return_exceptions=True)
+                if is_probe:
+                    await breaker.abort_probe()
+                raise
             except BaseException as exc:
                 elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
                 self._latency_ms_sum[backend.name] += elapsed_ms
@@ -762,6 +804,10 @@ class AsyncLlmGuardClient:
                 if idx > 0:
                     self.metrics["failovers_total"] += 1
                 break
+            except asyncio.CancelledError:
+                self._release_bulkhead(backend)
+                await self._refund_failed_reservation(estimated_tokens)
+                raise
             except BaseException as exc:
                 self._release_bulkhead(backend)
                 last_exc = exc
@@ -885,8 +931,9 @@ class AsyncLlmGuardClient:
                 "# TYPE llm_guard_backend_circuit_open gauge",
             ]
         )
+        circuit_states = self.get_circuit_states()
         for b in self.backends:
-            is_open = 1 if self.breakers[b.name].state is CircuitState.OPEN else 0
+            is_open = 1 if circuit_states[b.name] == CircuitState.OPEN.value else 0
             lines.append(f'llm_guard_backend_circuit_open{{backend="{b.name}"}} {is_open}')
 
         lines.extend(

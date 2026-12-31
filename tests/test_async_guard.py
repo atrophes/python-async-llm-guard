@@ -708,3 +708,168 @@ def test_proxy_rejects_bool_max_tokens_empty_messages_and_forwards_sse_retry_aft
         proxy.close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_hedged_cancellation_does_not_trip_breaker_and_abort_probe_unwedges_half_open() -> None:
+    async def run() -> None:
+        async def slow_primary_transport(backend: BackendConfig, payload: dict) -> dict:
+            if backend.name == "primary":
+                await asyncio.sleep(0.25)
+                return {"id": "late", "usage": {"total_tokens": 10}}
+            await asyncio.sleep(0.002)
+            return {"id": "fast-sec", "usage": {"total_tokens": 10}}
+
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="primary",
+                    url="http://127.0.0.1:0/v1",
+                    model="m1",
+                    failure_threshold=1,
+                    recovery_timeout_s=10.0,
+                ),
+                BackendConfig(name="secondary", url="http://127.0.0.1:0/v1", model="m2"),
+            ],
+            retry_policy=RetryPolicy(max_attempts=1),
+            hedge_delay_s=0.01,
+            transport=slow_primary_transport,
+        )
+        for _ in range(3):
+            res = await client.chat_completion({"messages": [{"role": "user", "content": "hi"}]})
+            assert res["id"] == "fast-sec"
+        assert client.breakers["primary"].state is CircuitState.CLOSED
+        assert client.metrics["backend_errors_total:primary"] == 0
+
+        # Verify cancelling an in-flight HALF_OPEN probe releases the probe slot cleanly.
+        now = 10.0
+        probe_started = asyncio.Event()
+
+        async def probe_transport(backend: BackendConfig, payload: dict) -> dict:
+            if payload.get("fail"):
+                raise BackendHttpError(503, "down")
+            if payload.get("hang"):
+                probe_started.set()
+                await asyncio.sleep(1.0)
+            return {"id": "recovered", "usage": {"total_tokens": 5}}
+
+        probe_client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="p",
+                    url="http://127.0.0.1:0/v1",
+                    model="m1",
+                    failure_threshold=1,
+                    recovery_timeout_s=5.0,
+                )
+            ],
+            retry_policy=RetryPolicy(max_attempts=1),
+            transport=probe_transport,
+            clock=lambda: now,
+        )
+        with pytest.raises(GuardExhaustedError):
+            await probe_client.chat_completion({"messages": [{"role": "user", "content": "x"}], "fail": True})
+        assert 'llm_guard_backend_circuit_open{backend="p"} 1' in probe_client.render_prometheus()
+
+        now = 16.0
+        assert 'llm_guard_backend_circuit_open{backend="p"} 0' in probe_client.render_prometheus()
+        task = asyncio.create_task(
+            probe_client.chat_completion({"messages": [{"role": "user", "content": "probe"}], "hang": True})
+        )
+        await probe_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Subsequent probe must succeed instead of raising CircuitOpenError ("probe already in flight").
+        ok = await probe_client.chat_completion({"messages": [{"role": "user", "content": "recover"}]})
+        assert ok["id"] == "recovered"
+        assert probe_client.breakers["p"].state is CircuitState.CLOSED
+
+    asyncio.run(run())
+
+
+def test_virtual_debt_cancel_refund_and_config_validation() -> None:
+    with pytest.raises(ValueError):
+        BackendConfig(name=" ", url="http://127.0.0.1:80/v1", model="m")
+    with pytest.raises(ValueError):
+        BackendConfig(name="bad-url", url="ftp://127.0.0.1/v1", model="m")
+    with pytest.raises(ValueError):
+        BackendConfig(name="bad-timeout", url="http://127.0.0.1:80/v1", model="m", timeout_s=0.0)
+    with pytest.raises(ValueError):
+        AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(name="dup", url="http://127.0.0.1:80/v1", model="m1"),
+                BackendConfig(name="dup", url="http://127.0.0.1:81/v1", model="m2"),
+            ]
+        )
+
+    async def run() -> None:
+        bucket = AsyncTokenBucket(rate_per_sec=10.0, capacity=4.0)
+        await bucket.acquire(4.0)
+        waiter = asyncio.create_task(bucket.acquire(2.0, timeout_s=2.0))
+        await asyncio.sleep(0.01)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert await bucket.available() >= 0.0
+
+    asyncio.run(run())
+
+
+def test_proxy_models_head_405_and_validation() -> None:
+    client = AsyncLlmGuardClient(
+        backends=[
+            BackendConfig(name="primary", url="http://127.0.0.1:1/v1", model="llama-3.3-70b"),
+            BackendConfig(name="backup", url="http://127.0.0.1:1/v1", model="gpt-4o-mini"),
+        ],
+        limiter=DualRateLimiter(rpm=600, tpm=6000, rpm_burst=20, tpm_burst=1000),
+    )
+    proxy = GuardProxyServer(client, host="127.0.0.1", port=0)
+    port = proxy.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+            assert r.status == 200
+            models = json.loads(r.read().decode("utf-8"))
+            assert models["object"] == "list"
+            assert [m["id"] for m in models["data"]] == ["llama-3.3-70b", "gpt-4o-mini"]
+
+        for path in ("/healthz", "/metrics", "/v1/models"):
+            head_req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=5) as r:
+                assert r.status == 200
+                assert r.read() == b""
+
+        with pytest.raises(urllib.error.HTTPError) as err_get_chat:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/chat/completions", timeout=5)
+        assert err_get_chat.value.code == 405
+        assert err_get_chat.value.headers.get("Allow") == "POST"
+
+        bad_post = urllib.request.Request(
+            f"http://127.0.0.1:{port}/healthz", data=b"{}", method="POST"
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_post_health:
+            urllib.request.urlopen(bad_post, timeout=5)
+        assert err_post_health.value.code == 405
+        assert err_post_health.value.headers.get("Allow") == "GET, HEAD"
+
+        non_dict_msg = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": ["not-a-dict"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_msg:
+            urllib.request.urlopen(non_dict_msg, timeout=5)
+        assert err_msg.value.code == 400
+
+        over_cap = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 99999}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_cap:
+            urllib.request.urlopen(over_cap, timeout=5)
+        assert err_cap.value.code == 400
+    finally:
+        proxy.close()

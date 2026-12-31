@@ -30,6 +30,14 @@ SECURITY_HEADERS = {
 }
 
 
+def _sanitize_request_id(raw: str | None) -> str:
+    if raw:
+        cleaned = "".join(ch for ch in raw if 32 <= ord(ch) <= 126).strip()[:128]
+        if cleaned:
+            return cleaned
+    return f"req-{uuid.uuid4().hex[:12]}"
+
+
 class GuardProxyServer:
     """Thread-safe local HTTP/SSE gateway driving AsyncLlmGuardClient on a background event loop."""
 
@@ -59,6 +67,7 @@ class GuardProxyServer:
                 payload: dict[str, Any],
                 extra_headers: dict[str, str] | None = None,
                 close: bool = False,
+                head_only: bool = False,
             ) -> None:
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
@@ -73,13 +82,14 @@ class GuardProxyServer:
                     for k, v in extra_headers.items():
                         self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                if not head_only:
+                    self.wfile.write(body)
 
-            def do_GET(self) -> None:
+            def _serve_get_or_head(self, head_only: bool) -> None:
                 path = self.path.split("?", 1)[0]
                 if path == "/healthz":
                     snap = proxy.client.health_snapshot()
-                    self._send_json(200 if snap["ok"] else 503, snap)
+                    self._send_json(200 if snap["ok"] else 503, snap, head_only=head_only)
                     return
                 if path == "/metrics":
                     text = proxy.client.render_prometheus().encode("utf-8")
@@ -89,12 +99,44 @@ class GuardProxyServer:
                     for k, v in SECURITY_HEADERS.items():
                         self.send_header(k, v)
                     self.end_headers()
-                    self.wfile.write(text)
+                    if not head_only:
+                        self.wfile.write(text)
                     return
-                self._send_json(404, {"error": "not_found"})
+                if path == "/v1/models":
+                    models_payload = {
+                        "object": "list",
+                        "data": [
+                            {"id": b.model, "object": "model", "owned_by": b.name}
+                            for b in proxy.client.backends
+                        ],
+                    }
+                    self._send_json(200, models_payload, head_only=head_only)
+                    return
+                if path == "/v1/chat/completions":
+                    self._send_json(
+                        405,
+                        {"error": "method_not_allowed"},
+                        extra_headers={"Allow": "POST"},
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"}, head_only=head_only)
+
+            def do_GET(self) -> None:
+                self._serve_get_or_head(head_only=False)
+
+            def do_HEAD(self) -> None:
+                self._serve_get_or_head(head_only=True)
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if path in {"/healthz", "/metrics", "/v1/models"}:
+                    self._send_json(
+                        405,
+                        {"error": "method_not_allowed"},
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
+                    return
                 if path != "/v1/chat/completions":
                     self._send_json(404, {"error": "not_found"})
                     return
@@ -119,6 +161,9 @@ class GuardProxyServer:
                     return
 
                 raw_body = self.rfile.read(length)
+                if len(raw_body) != length:
+                    self._send_json(400, {"error": "truncated request body"}, close=True)
+                    return
                 try:
                     payload = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
@@ -126,11 +171,19 @@ class GuardProxyServer:
                     return
 
                 msgs = payload.get("messages") if isinstance(payload, dict) else None
-                if not isinstance(payload, dict) or not isinstance(msgs, list) or len(msgs) == 0:
-                    self._send_json(400, {"error": "payload must be a JSON object with a non-empty messages list"})
+                if (
+                    not isinstance(payload, dict)
+                    or not isinstance(msgs, list)
+                    or len(msgs) == 0
+                    or not all(isinstance(m, dict) for m in msgs)
+                ):
+                    self._send_json(
+                        400,
+                        {"error": "payload must be a JSON object with a non-empty list of message objects"},
+                    )
                     return
 
-                req_id = self.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
+                req_id = _sanitize_request_id(self.headers.get("X-Request-ID"))
                 est_tokens = payload.get("max_tokens")
                 estimated_tokens = (
                     est_tokens
@@ -162,6 +215,8 @@ class GuardProxyServer:
                     if isinstance(exc.last_exc, BackendHttpError) and exc.last_exc.retry_after_s is not None:
                         extra["Retry-After"] = str(int(max(1, round(exc.last_exc.retry_after_s))))
                     self._send_json(502, {"error": str(exc)}, extra_headers=extra)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, extra_headers={"X-Request-ID": req_id})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)}, extra_headers={"X-Request-ID": req_id})
 
@@ -203,6 +258,8 @@ class GuardProxyServer:
                         if isinstance(err.last_exc, BackendHttpError) and err.last_exc.retry_after_s is not None:
                             extra["Retry-After"] = str(int(max(1, round(err.last_exc.retry_after_s))))
                         self._send_json(502, {"error": str(err)}, extra_headers=extra)
+                    elif isinstance(err, ValueError):
+                        self._send_json(400, {"error": str(err)}, extra_headers={"X-Request-ID": req_id})
                     else:
                         self._send_json(502, {"error": str(err)}, extra_headers={"X-Request-ID": req_id})
                     return
