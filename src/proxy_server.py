@@ -53,11 +53,20 @@ class GuardProxyServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: dict[str, Any],
+                extra_headers: dict[str, str] | None = None,
+                close: bool = False,
+            ) -> None:
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                if close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 for k, v in SECURITY_HEADERS.items():
                     self.send_header(k, v)
                 if extra_headers:
@@ -92,16 +101,21 @@ class GuardProxyServer:
 
                 te = self.headers.get("Transfer-Encoding", "")
                 if te:
-                    self._send_json(400, {"error": "chunked transfer encoding is not supported"})
+                    raw_cl = self.headers.get("Content-Length", "").strip()
+                    if raw_cl.isdigit() and int(raw_cl) <= 65536:
+                        _ = self.rfile.read(int(raw_cl))
+                    self._send_json(400, {"error": "chunked transfer encoding is not supported"}, close=True)
                     return
 
                 raw_len = self.headers.get("Content-Length")
                 if raw_len is None or not raw_len.strip().isdigit():
-                    self._send_json(400, {"error": "valid Content-Length header is required"})
+                    self._send_json(400, {"error": "valid Content-Length header is required"}, close=True)
                     return
                 length = int(raw_len.strip())
                 if length > proxy.max_request_bytes:
-                    self._send_json(413, {"error": "request body exceeds max bytes"})
+                    if length <= 65536:
+                        _ = self.rfile.read(length)
+                    self._send_json(413, {"error": "request body exceeds max bytes"}, close=True)
                     return
 
                 raw_body = self.rfile.read(length)
