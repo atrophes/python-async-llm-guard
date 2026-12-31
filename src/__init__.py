@@ -15,6 +15,7 @@ from .async_guard import (
     hedged_call,
     urllib_json_post,
 )
+from .proxy_server import GuardProxyServer
 
 __all__ = [
     "AsyncLlmGuardClient",
@@ -27,6 +28,7 @@ __all__ = [
     "CircuitState",
     "DualRateLimiter",
     "GuardExhaustedError",
+    "GuardProxyServer",
     "RetryPolicy",
     "hedged_call",
     "urllib_json_post",

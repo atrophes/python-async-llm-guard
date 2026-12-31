@@ -8,6 +8,8 @@ import json
 import random
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import pytest
 
@@ -21,9 +23,11 @@ from src.async_guard import (
     CircuitOpenError,
     CircuitState,
     DualRateLimiter,
+    GuardExhaustedError,
     RetryPolicy,
     hedged_call,
 )
+from src.proxy_server import GuardProxyServer
 
 
 def test_bucket_sleeps_outside_lock() -> None:
@@ -449,3 +453,175 @@ def test_sse_early_cancellation_releases_bulkhead_cleanly() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_failed_calls_refund_tokens_and_hedged_400_fails_fast() -> None:
+    calls: list[str] = []
+
+    async def mock_transport(backend: BackendConfig, payload: dict) -> dict:
+        calls.append(backend.name)
+        if backend.name in {"p1", "p2"}:
+            raise BackendHttpError(400, "invalid prompt")
+        return {"id": "should-not-run", "usage": {"total_tokens": 10}}
+
+    async def run() -> None:
+        limiter = DualRateLimiter(rpm=600, tpm=6000, rpm_burst=20, tpm_burst=1000)
+        async with AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(name="p1", url="http://127.0.0.1:0/v1", model="m1"),
+                BackendConfig(name="p2", url="http://127.0.0.1:0/v1", model="m2"),
+                BackendConfig(name="p3", url="http://127.0.0.1:0/v1", model="m3"),
+            ],
+            limiter=limiter,
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_s=0.001),
+            hedge_delay_s=0.01,
+            transport=mock_transport,
+        ) as client:
+            assert client._build_headers(
+                BackendConfig(name="x", url="http://x", model="m", headers={"x-request-id": "custom"}),
+                "auto-id",
+            ) == {"x-request-id": "custom"}
+
+            with pytest.raises(BackendHttpError) as exc_info:
+                await client.chat_completion({"messages": [{"role": "user", "content": "bad"}]}, estimated_tokens=700)
+            assert exc_info.value.status == 400
+            # Must NOT fall through to p3 on non-retryable 400.
+            assert "p3" not in calls
+            assert await limiter.tok_bucket.available() == pytest.approx(1000.0, abs=5.0)
+            assert client.metrics["tokens_refunded_on_error_total"] == 700
+            snap = client.health_snapshot()
+            assert snap["ok"] is True
+            assert 'llm_guard_backend_latency_ms_count{backend="p1"}' in client.render_prometheus()
+
+    asyncio.run(run())
+
+
+def test_http_proxy_server_json_sse_health_and_security_guards() -> None:
+    class MockUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"id":"s1","choices":[{"delta":{"content":"Hi"}}]}\n\n')
+                self.wfile.write(b'data: {"id":"s2","choices":[],"usage":{"total_tokens":42}}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "id": "proxy-ok",
+                        "echo_req_id": self.headers.get("X-Request-ID"),
+                        "usage": {"total_tokens": 55},
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
+    up_port = upstream.server_address[1]
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+
+    client = AsyncLlmGuardClient(
+        backends=[BackendConfig(name="up", url=f"http://127.0.0.1:{up_port}/v1/chat/completions", model="m1")],
+        limiter=DualRateLimiter(rpm=600, tpm=60_000, rpm_burst=20, tpm_burst=10_000),
+    )
+    proxy = GuardProxyServer(client, host="127.0.0.1", port=0, max_request_bytes=256)
+    port = proxy.start()
+    try:
+        # 1. Buffered JSON completion + security headers
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "ping"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Request-ID": "trace-proxy-1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+            assert r.headers.get("X-Content-Type-Options") == "nosniff"
+            assert r.headers.get("X-Frame-Options") == "DENY"
+            data = json.loads(r.read().decode("utf-8"))
+            assert data["echo_req_id"] == "trace-proxy-1"
+
+        # 2. Live SSE streaming through proxy
+        sse_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "stream"}], "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(sse_req, timeout=5) as r:
+            raw_sse = r.read().decode("utf-8")
+            assert '"content": "Hi"' in raw_sse
+            assert "data: [DONE]" in raw_sse
+
+        # 3. 413 oversized body guard
+        big_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "x" * 400}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err413:
+            urllib.request.urlopen(big_req, timeout=5)
+        assert err413.value.code == 413
+
+        # 4. /healthz and /metrics
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert health["metrics"]["tokens_actual_total"] == 97
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as r:
+            prom = r.read().decode("utf-8")
+            assert 'llm_guard_backend_latency_ms_count{backend="up"} 2' in prom
+    finally:
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_guard_exhausted_refunds_tokens_and_proxy_rejects_chunked() -> None:
+    async def run() -> None:
+        async def failing_transport(backend: BackendConfig, payload: dict) -> dict:
+            raise BackendHttpError(503, "down")
+
+        limiter = DualRateLimiter(rpm=600, tpm=6000, rpm_burst=20, tpm_burst=1000)
+        client = AsyncLlmGuardClient(
+            backends=[BackendConfig(name="b1", url="http://127.0.0.1:0/v1", model="m1")],
+            limiter=limiter,
+            retry_policy=RetryPolicy(max_attempts=1),
+            transport=failing_transport,
+        )
+        with pytest.raises(GuardExhaustedError):
+            await client.chat_completion({"messages": [{"role": "user", "content": "hi"}]}, estimated_tokens=600)
+        assert await limiter.tok_bucket.available() == pytest.approx(1000.0, abs=5.0)
+        assert client.metrics["tokens_refunded_on_error_total"] == 600
+
+    asyncio.run(run())
+
+    client = AsyncLlmGuardClient(
+        backends=[BackendConfig(name="up", url="http://127.0.0.1:1/v1", model="m1")],
+    )
+    proxy = GuardProxyServer(client, host="127.0.0.1", port=0)
+    port = proxy.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err400:
+            urllib.request.urlopen(req, timeout=5)
+        assert err400.value.code == 400
+    finally:
+        proxy.close()

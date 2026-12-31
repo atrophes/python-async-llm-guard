@@ -465,11 +465,52 @@ class AsyncLlmGuardClient:
             for b in self.backends
         }
         self._in_flight: dict[str, int] = {b.name: 0 for b in self.backends}
+        self._latency_ms_sum: dict[str, float] = {b.name: 0.0 for b in self.backends}
+        self._latency_ms_count: dict[str, int] = {b.name: 0 for b in self.backends}
         self.metrics: dict[str, int] = defaultdict(int)
+
+    async def __aenter__(self) -> AsyncLlmGuardClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Placeholder async lifecycle hook for callers using `async with`."""
+        return None
+
+    def get_circuit_states(self) -> dict[str, str]:
+        """Return current circuit-breaker state per backend name."""
+        now = self._clock()
+        states: dict[str, str] = {}
+        for b in self.backends:
+            br = self.breakers[b.name]
+            if br.state is CircuitState.OPEN and (now - br._opened_at) >= br.recovery_timeout_s:
+                states[b.name] = CircuitState.HALF_OPEN.value
+            else:
+                states[b.name] = br.state.value
+        return states
+
+    def health_snapshot(self) -> dict[str, Any]:
+        """Return JSON-serializable operational health and backend telemetry."""
+        states = self.get_circuit_states()
+        all_open = all(state == CircuitState.OPEN.value for state in states.values())
+        return {
+            "ok": not all_open,
+            "circuits": states,
+            "in_flight": dict(self._in_flight),
+            "metrics": dict(self.metrics),
+            "latency_ms_avg": {
+                b.name: round(self._latency_ms_sum[b.name] / self._latency_ms_count[b.name], 3)
+                if self._latency_ms_count[b.name] > 0
+                else 0.0
+                for b in self.backends
+            },
+        }
 
     def _build_headers(self, backend: BackendConfig, request_id: str | None) -> dict[str, str]:
         merged = dict(backend.headers or {})
-        if request_id and "X-Request-ID" not in merged:
+        if request_id and not any(k.lower() == "x-request-id" for k in merged):
             merged["X-Request-ID"] = request_id
         return merged
 
@@ -515,6 +556,7 @@ class AsyncLlmGuardClient:
         for idx in range(attempts):
             self.metrics[f"backend_requests_total:{backend.name}"] += 1
             await self._acquire_bulkhead(backend)
+            t0 = self._clock()
             try:
                 coro = (
                     self._custom_transport(backend, payload)
@@ -535,11 +577,20 @@ class AsyncLlmGuardClient:
                 if delay > 0:
                     await asyncio.sleep(delay)
             finally:
+                elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                self._latency_ms_sum[backend.name] += elapsed_ms
+                self._latency_ms_count[backend.name] += 1
                 self._release_bulkhead(backend)
 
         assert last_exc is not None
         await breaker.record_failure()
         raise last_exc
+
+    async def _refund_failed_reservation(self, estimated_tokens: int) -> None:
+        if self.limiter is None or estimated_tokens <= 0:
+            return
+        await self.limiter.reconcile_tokens(estimated_tokens, 0)
+        self.metrics["tokens_refunded_on_error_total"] += estimated_tokens
 
     async def chat_completion(
         self,
@@ -557,46 +608,53 @@ class AsyncLlmGuardClient:
                 self.metrics["rate_limited_total"] += 1
                 raise
 
-        if self.hedge_delay_s is not None and len(self.backends) >= 2:
-            b0, b1 = self.backends[0], self.backends[1]
-            try:
-                res, winner = await hedged_call(
-                    lambda: self._call_backend_with_retry(b0, payload, request_id=req_id),
-                    lambda: self._call_backend_with_retry(b1, payload, request_id=req_id),
-                    hedge_delay_s=self.hedge_delay_s,
-                )
-                if winner == "secondary":
-                    self.metrics["hedged_wins_secondary_total"] += 1
-                else:
-                    self.metrics["hedged_wins_primary_total"] += 1
-                await self._reconcile_usage(estimated_tokens, res)
-                return res
-            except BaseException:
-                # Fall through to remaining backends beyond the first two if present.
-                remaining = self.backends[2:]
-                if not remaining:
-                    self.metrics["requests_failed_total"] += 1
-                    raise
-                candidates = remaining
-        else:
-            candidates = self.backends
+        try:
+            if self.hedge_delay_s is not None and len(self.backends) >= 2:
+                b0, b1 = self.backends[0], self.backends[1]
+                try:
+                    res, winner = await hedged_call(
+                        lambda: self._call_backend_with_retry(b0, payload, request_id=req_id),
+                        lambda: self._call_backend_with_retry(b1, payload, request_id=req_id),
+                        hedge_delay_s=self.hedge_delay_s,
+                    )
+                    if winner == "secondary":
+                        self.metrics["hedged_wins_secondary_total"] += 1
+                    else:
+                        self.metrics["hedged_wins_primary_total"] += 1
+                    await self._reconcile_usage(estimated_tokens, res)
+                    return res
+                except BaseException as exc:
+                    if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
+                        self.metrics["requests_failed_total"] += 1
+                        raise
+                    # Fall through to remaining backends beyond the first two if present.
+                    remaining = self.backends[2:]
+                    if not remaining:
+                        self.metrics["requests_failed_total"] += 1
+                        raise
+                    candidates = remaining
+            else:
+                candidates = self.backends
 
-        errors: list[str] = []
-        for idx, backend in enumerate(candidates):
-            try:
-                res = await self._call_backend_with_retry(backend, payload, request_id=req_id)
-                if idx > 0:
-                    self.metrics["failovers_total"] += 1
-                await self._reconcile_usage(estimated_tokens, res)
-                return res
-            except BaseException as exc:
-                errors.append(f"{backend.name}:{exc}")
-                if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
-                    self.metrics["requests_failed_total"] += 1
-                    raise
+            errors: list[str] = []
+            for idx, backend in enumerate(candidates):
+                try:
+                    res = await self._call_backend_with_retry(backend, payload, request_id=req_id)
+                    if idx > 0:
+                        self.metrics["failovers_total"] += 1
+                    await self._reconcile_usage(estimated_tokens, res)
+                    return res
+                except BaseException as exc:
+                    errors.append(f"{backend.name}:{exc}")
+                    if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
+                        self.metrics["requests_failed_total"] += 1
+                        raise
 
-        self.metrics["requests_failed_total"] += 1
-        raise GuardExhaustedError("; ".join(errors))
+            self.metrics["requests_failed_total"] += 1
+            raise GuardExhaustedError("; ".join(errors))
+        except BaseException:
+            await self._refund_failed_reservation(estimated_tokens)
+            raise
 
     async def _open_sse_stream(
         self,
@@ -617,6 +675,7 @@ class AsyncLlmGuardClient:
             self.metrics[f"backend_requests_total:{backend.name}"] += 1
             queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
             cancel_event = threading.Event()
+            t0 = self._clock()
             reader_task = asyncio.create_task(
                 asyncio.to_thread(
                     _stream_sse_sync,
@@ -633,10 +692,16 @@ class AsyncLlmGuardClient:
                 kind, value = await asyncio.wait_for(queue.get(), timeout=backend.timeout_s)
                 if kind == "error":
                     raise value
+                elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                self._latency_ms_sum[backend.name] += elapsed_ms
+                self._latency_ms_count[backend.name] += 1
                 await breaker.record_success()
                 first_chunk = value if kind == "chunk" else None
                 return first_chunk, queue, cancel_event, reader_task
             except BaseException as exc:
+                elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                self._latency_ms_sum[backend.name] += elapsed_ms
+                self._latency_ms_count[backend.name] += 1
                 cancel_event.set()
                 await asyncio.gather(reader_task, return_exceptions=True)
                 last_exc = exc
@@ -692,16 +757,21 @@ class AsyncLlmGuardClient:
                 errors.append(f"{backend.name}:{exc}")
                 if isinstance(exc, BackendHttpError) and not self.retry_policy.is_retryable(exc):
                     self.metrics["requests_failed_total"] += 1
+                    await self._refund_failed_reservation(estimated_tokens)
                     raise
 
         if selected_backend is None or queue is None or cancel_event is None or reader_task is None:
             self.metrics["requests_failed_total"] += 1
+            await self._refund_failed_reservation(estimated_tokens)
             raise GuardExhaustedError("; ".join(errors))
 
         last_total_tokens: int | None = None
+        yielded_chunks = 0
+        stream_errored = False
         try:
             if first_chunk is not None:
                 self.metrics["stream_chunks_total"] += 1
+                yielded_chunks += 1
                 tok = _extract_total_tokens(first_chunk)
                 if tok is not None:
                     last_total_tokens = tok
@@ -712,16 +782,23 @@ class AsyncLlmGuardClient:
                     if kind == "done":
                         break
                     if kind == "error":
+                        stream_errored = True
                         await self.breakers[selected_backend.name].record_failure()
                         self.metrics[f"backend_errors_total:{selected_backend.name}"] += 1
                         self.metrics["requests_failed_total"] += 1
                         raise value
                     if kind == "chunk":
                         self.metrics["stream_chunks_total"] += 1
+                        yielded_chunks += 1
                         tok = _extract_total_tokens(value)
                         if tok is not None:
                             last_total_tokens = tok
                         yield value
+        except GeneratorExit:
+            raise
+        except BaseException:
+            stream_errored = True
+            raise
         finally:
             cancel_event.set()
             await asyncio.gather(reader_task, return_exceptions=True)
@@ -730,6 +807,8 @@ class AsyncLlmGuardClient:
                 self.metrics["tokens_actual_total"] += last_total_tokens
                 if self.limiter is not None:
                     await self.limiter.reconcile_tokens(estimated_tokens, last_total_tokens)
+            elif yielded_chunks == 0 or stream_errored:
+                await self._refund_failed_reservation(estimated_tokens)
 
     async def _reconcile_usage(self, estimated_tokens: int, response: dict[str, Any]) -> None:
         total_tok = _extract_total_tokens(response)
@@ -751,6 +830,7 @@ class AsyncLlmGuardClient:
             f"llm_guard_requests_failed_total {self.metrics['requests_failed_total']}",
             f"llm_guard_stream_chunks_total {self.metrics['stream_chunks_total']}",
             f"llm_guard_tokens_actual_total {self.metrics['tokens_actual_total']}",
+            f"llm_guard_tokens_refunded_on_error_total {self.metrics['tokens_refunded_on_error_total']}",
         ]
         for b in self.backends:
             br = self.breakers[b.name]
@@ -763,4 +843,10 @@ class AsyncLlmGuardClient:
             )
             lines.append(f'llm_guard_backend_in_flight{{backend="{b.name}"}} {self._in_flight[b.name]}')
             lines.append(f'llm_guard_backend_circuit_open{{backend="{b.name}"}} {is_open}')
+            lines.append(
+                f'llm_guard_backend_latency_ms_sum{{backend="{b.name}"}} {self._latency_ms_sum[b.name]:.3f}'
+            )
+            lines.append(
+                f'llm_guard_backend_latency_ms_count{{backend="{b.name}"}} {self._latency_ms_count[b.name]}'
+            )
         return "\n".join(lines) + "\n"
