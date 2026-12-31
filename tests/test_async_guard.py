@@ -1,0 +1,451 @@
+"""Unit and local HTTP integration tests for python-async-llm-guard."""
+
+from __future__ import annotations
+
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import random
+import threading
+import time
+
+import pytest
+
+from src.async_guard import (
+    AsyncLlmGuardClient,
+    AsyncTokenBucket,
+    BackendConfig,
+    BackendHttpError,
+    BucketTimeoutError,
+    CircuitBreaker,
+    CircuitOpenError,
+    CircuitState,
+    DualRateLimiter,
+    RetryPolicy,
+    hedged_call,
+)
+
+
+def test_bucket_sleeps_outside_lock() -> None:
+    async def run() -> None:
+        # Start empty after draining burst=1; 50 tokens/sec -> 4 concurrent acquires of 1
+        # need 0.08s serialized if lock held during sleep, or ~0.08s? Wait: if 4 callers acquire
+        # simultaneously when bucket has 4 tokens left after refill: use rate=100/s, cap=1, drain 1,
+        # actually test concurrent acquire(0.5) with cap=2 vs blocking inside lock:
+        # Better: check that acquiring 20 tokens across 5 tasks at rate=100/s, cap=4 completes well
+        # below naive sum-of-sleeps when bucket has initial burst=4 and tasks don't block lock.
+        bucket = AsyncTokenBucket(rate_per_sec=100.0, capacity=4.0)
+        await bucket.acquire(4.0)
+
+        t0 = time.monotonic()
+        # Each asks for 1 token; total 4 tokens needed at 100/s = ~0.04s wall time,
+        # whereas serializing 1+2+3+4 waits under lock would take ~0.10s.
+        results = await asyncio.gather(*(bucket.acquire(1.0, timeout_s=1.0) for _ in range(4)))
+        elapsed = time.monotonic() - t0
+        assert len(results) == 4
+        assert elapsed < 0.095
+
+    asyncio.run(run())
+
+
+def test_dual_limiter_enforces_and_refunds_unused_tokens() -> None:
+    async def run() -> None:
+        limiter = DualRateLimiter(rpm=600, tpm=6000, rpm_burst=10, tpm_burst=1000)
+        await limiter.acquire(estimated_tokens=800, timeout_s=0.5)
+        avail_after_reserve = await limiter.tok_bucket.available()
+        assert avail_after_reserve < 250
+
+        await limiter.reconcile_tokens(estimated_tokens=800, actual_tokens=150)
+        avail_after_refund = await limiter.tok_bucket.available()
+        assert avail_after_refund >= 840
+
+    asyncio.run(run())
+
+
+def test_bucket_timeout_leaves_no_ghost_deduction() -> None:
+    async def run() -> None:
+        limiter = DualRateLimiter(rpm=600, tpm=60, rpm_burst=5, tpm_burst=100)
+        # Drain TPM bucket completely so next TPM acquire times out, checking RPM is refunded.
+        await limiter.tok_bucket.acquire(100.0)
+        rpm_before = await limiter.req_bucket.available()
+        with pytest.raises(BucketTimeoutError):
+            await limiter.acquire(estimated_tokens=80, timeout_s=0.02)
+        rpm_after = await limiter.req_bucket.available()
+        assert rpm_after >= rpm_before - 0.01
+
+    asyncio.run(run())
+
+
+def test_circuit_breaker_single_half_open_probe() -> None:
+    async def run() -> None:
+        now = 100.0
+        breaker = CircuitBreaker("primary", failure_threshold=2, recovery_timeout_s=5.0, clock=lambda: now)
+
+        assert await breaker.before_call() is False
+        await breaker.record_failure()
+        assert breaker.state is CircuitState.CLOSED
+        await breaker.record_failure()
+        assert breaker.state is CircuitState.OPEN
+
+        with pytest.raises(CircuitOpenError):
+            await breaker.before_call()
+
+        now = 106.0
+        assert await breaker.before_call() is True
+        assert breaker.state is CircuitState.HALF_OPEN
+
+        # Second concurrent caller must be blocked while first probe is in flight.
+        with pytest.raises(CircuitOpenError):
+            await breaker.before_call()
+
+        await breaker.record_success()
+        assert breaker.state is CircuitState.CLOSED
+
+    asyncio.run(run())
+
+
+def test_hedged_call_fast_primary_never_launches_secondary() -> None:
+    async def run() -> None:
+        secondary_started = 0
+
+        async def primary() -> str:
+            await asyncio.sleep(0.002)
+            return "fast-primary"
+
+        async def secondary() -> str:
+            nonlocal secondary_started
+            secondary_started += 1
+            return "secondary"
+
+        res, winner = await hedged_call(primary, secondary, hedge_delay_s=0.05)
+        assert res == "fast-primary"
+        assert winner == "primary"
+        assert secondary_started == 0
+
+    asyncio.run(run())
+
+
+def test_hedged_call_slow_primary_wins_via_secondary_and_drains_cleanly() -> None:
+    async def run() -> None:
+        primary_cancelled = False
+
+        async def slow_primary() -> str:
+            nonlocal primary_cancelled
+            try:
+                await asyncio.sleep(0.5)
+                return "late-primary"
+            except asyncio.CancelledError:
+                primary_cancelled = True
+                raise
+
+        async def fast_secondary() -> str:
+            await asyncio.sleep(0.003)
+            return "fast-secondary"
+
+        res, winner = await hedged_call(slow_primary, fast_secondary, hedge_delay_s=0.01)
+        assert res == "fast-secondary"
+        assert winner == "secondary"
+        assert primary_cancelled is True
+
+    asyncio.run(run())
+
+
+def test_retry_policy_honors_retry_after_and_skips_400() -> None:
+    policy = RetryPolicy(max_attempts=3, base_delay_s=0.01, max_delay_s=0.5, rng=random.Random(42))
+    exc_429 = BackendHttpError(429, "rate limited", retry_after_s=0.25)
+    exc_400 = BackendHttpError(400, "bad prompt")
+    assert policy.is_retryable(exc_429) is True
+    assert policy.compute_delay(0, exc_429) == pytest.approx(0.25)
+    assert policy.is_retryable(exc_400) is False
+
+
+def test_live_local_http_failover_and_prometheus_metrics() -> None:
+    class MockHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            if self.path == "/fail503":
+                self.send_response(503)
+                self.send_header("Retry-After", "0.01")
+                self.end_headers()
+                self.wfile.write(b'{"error":"overloaded"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            resp = {
+                "id": "ok-1",
+                "model": body.get("model"),
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"total_tokens": 110},
+            }
+            self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run() -> None:
+        limiter = DualRateLimiter(rpm=600, tpm=60000, rpm_burst=20, tpm_burst=20000)
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(name="gpu-a", url=f"http://127.0.0.1:{port}/fail503", model="llama-8b", failure_threshold=1),
+                BackendConfig(name="gpu-b", url=f"http://127.0.0.1:{port}/v1/chat/completions", model="llama-70b"),
+            ],
+            limiter=limiter,
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_s=0.005, max_delay_s=0.02),
+        )
+        res = await client.chat_completion({"messages": [{"role": "user", "content": "hi"}]}, estimated_tokens=500)
+        assert res["model"] == "llama-70b"
+        assert client.breakers["gpu-a"].state is CircuitState.OPEN
+        assert client.metrics["failovers_total"] == 1
+        assert client.metrics["tokens_actual_total"] == 110
+        prom = client.render_prometheus()
+        assert 'llm_guard_backend_circuit_open{backend="gpu-a"} 1' in prom
+        assert "llm_guard_failovers_total 1" in prom
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dual_limiter_synthetic_clock_and_overage_debit() -> None:
+    async def run() -> None:
+        now = 50.0
+        limiter = DualRateLimiter(
+            rpm=60,
+            tpm=600,
+            rpm_burst=1,
+            tpm_burst=100,
+            clock=lambda: now,
+        )
+        # Acquire 80 tokens, then consume 120 actual tokens -> -20 overage debt.
+        await limiter.acquire(estimated_tokens=80, timeout_s=0.1)
+        await limiter.reconcile_tokens(estimated_tokens=80, actual_tokens=120)
+        avail_after_overage = await limiter.tok_bucket.available()
+        assert avail_after_overage == pytest.approx(-20.0)
+
+        # Synthetic clock did not advance, so immediate acquire(10) sees deficit=30 (3.0s @ 10/s) and times out cleanly.
+        with pytest.raises(BucketTimeoutError):
+            await limiter.acquire(estimated_tokens=10, timeout_s=0.5)
+
+        # Advance synthetic clock by 4s -> +40 tokens refilled (-20 + 40 = 20), plus RPM refilled (+4 -> capped at 1).
+        now = 54.0
+        await limiter.acquire(estimated_tokens=10, timeout_s=0.1)
+        assert await limiter.tok_bucket.available() == pytest.approx(10.0)
+
+    asyncio.run(run())
+
+
+def test_backend_concurrency_bulkhead_and_headers() -> None:
+    seen_headers: list[dict[str, str]] = []
+    lock = threading.Lock()
+
+    class MockHeaderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            with lock:
+                seen_headers.append(
+                    {
+                        "auth": self.headers.get("Authorization", ""),
+                        "req_id": self.headers.get("X-Request-ID", ""),
+                    }
+                )
+            time.sleep(0.03)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"id":"ok","usage":{"total_tokens":50}}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHeaderHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run() -> None:
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="capped",
+                    url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                    model="m1",
+                    headers={"Authorization": "Bearer test-token"},
+                    max_in_flight=2,
+                )
+            ]
+        )
+        t0 = time.monotonic()
+        await asyncio.gather(
+            *(
+                client.chat_completion(
+                    {"messages": [{"role": "user", "content": f"hi {i}"}]},
+                    request_id=f"trace-{i}",
+                )
+                for i in range(4)
+            )
+        )
+        elapsed = time.monotonic() - t0
+        # 4 calls of ~30ms with max_in_flight=2 must take >= 2 batches (~0.06s), not 1 batch (~0.03s).
+        assert elapsed >= 0.055
+        assert len(seen_headers) == 4
+        assert all(h["auth"] == "Bearer test-token" for h in seen_headers)
+        assert {h["req_id"] for h in seen_headers} == {"trace-0", "trace-1", "trace-2", "trace-3"}
+        prom = client.render_prometheus()
+        assert 'llm_guard_backend_in_flight{backend="capped"} 0' in prom
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_live_sse_streaming_failover_and_usage_reconciliation() -> None:
+    class MockSseHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            if self.path == "/fail503":
+                self.send_response(503)
+                self.send_header("Retry-After", "0.005")
+                self.end_headers()
+                self.wfile.write(b'{"error":"busy"}')
+                return
+            assert body.get("stream") is True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            chunks = [
+                'data: {"id":"c1","choices":[{"delta":{"content":"Hello"}}]}\n\n',
+                'data: {"id":"c2","choices":[{"delta":{"content":" world"}}]}\n\n',
+                'data: {"id":"c3","choices":[],"usage":{"total_tokens":95}}\n\n',
+                "data: [DONE]\n\n",
+            ]
+            for line in chunks:
+                self.wfile.write(line.encode("utf-8"))
+                self.wfile.flush()
+                time.sleep(0.005)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockSseHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run() -> None:
+        limiter = DualRateLimiter(rpm=600, tpm=60000, rpm_burst=10, tpm_burst=1000)
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="sse-primary",
+                    url=f"http://127.0.0.1:{port}/fail503",
+                    model="fast",
+                    failure_threshold=1,
+                ),
+                BackendConfig(
+                    name="sse-backup",
+                    url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                    model="backup",
+                    max_in_flight=2,
+                ),
+            ],
+            limiter=limiter,
+            retry_policy=RetryPolicy(max_attempts=1),
+        )
+        pieces: list[str] = []
+        async for chunk in client.stream_chat_completion(
+            {"messages": [{"role": "user", "content": "stream test"}]},
+            estimated_tokens=500,
+        ):
+            choices = chunk.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta", {}).get("content")
+                if delta:
+                    pieces.append(delta)
+
+        assert "".join(pieces) == "Hello world"
+        assert client.breakers["sse-primary"].state is CircuitState.OPEN
+        assert client.metrics["failovers_total"] == 1
+        assert client.metrics["stream_chunks_total"] == 3
+        assert client.metrics["tokens_actual_total"] == 95
+        assert await limiter.tok_bucket.available() >= 900.0
+        assert "llm_guard_stream_chunks_total 3" in client.render_prometheus()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_sse_early_cancellation_releases_bulkhead_cleanly() -> None:
+    class SlowSseHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for i in range(20):
+                    self.wfile.write(
+                        f'data: {{"id":"s-{i}","choices":[{{"delta":{{"content":"tok{i}"}}}}]}}\n\n'.encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                return
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowSseHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def run() -> None:
+        client = AsyncLlmGuardClient(
+            backends=[
+                BackendConfig(
+                    name="sse-only",
+                    url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                    model="stream-model",
+                    max_in_flight=1,
+                )
+            ]
+        )
+        stream = client.stream_chat_completion({"messages": [{"role": "user", "content": "stop early"}]})
+        first = await anext(stream)
+        assert first["id"] == "s-0"
+        await stream.aclose()
+
+        # Bulkhead slot (max_in_flight=1) and breaker must remain healthy after early client abort.
+        assert client._in_flight["sse-only"] == 0
+        assert client.breakers["sse-only"].state is CircuitState.CLOSED
+        stream2 = client.stream_chat_completion({"messages": [{"role": "user", "content": "second"}]})
+        second = await anext(stream2)
+        assert second["id"] == "s-0"
+        await stream2.aclose()
+        assert client._in_flight["sse-only"] == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
